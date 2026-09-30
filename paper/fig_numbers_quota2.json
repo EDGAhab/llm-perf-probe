@@ -1,0 +1,144 @@
+{
+  "per_PDT_day_gemini": {
+    "2026-09-24": {
+      "n": 66,
+      "n429": 59,
+      "rate": 0.8939,
+      "first429_within_day_cum": 1,
+      "day_first_request_is_429": true,
+      "partial_day": true
+    },
+    "2026-09-25": {
+      "n": 480,
+      "n429": 207,
+      "rate": 0.4313,
+      "first429_within_day_cum": 264,
+      "day_first_request_is_429": false,
+      "partial_day": false
+    },
+    "2026-09-26": {
+      "n": 480,
+      "n429": 0,
+      "rate": 0.0,
+      "first429_within_day_cum": null,
+      "day_first_request_is_429": false,
+      "partial_day": false
+    },
+    "2026-09-27": {
+      "n": 471,
+      "n429": 254,
+      "rate": 0.5393,
+      "first429_within_day_cum": 197,
+      "day_first_request_is_429": false,
+      "partial_day": false
+    },
+    "2026-09-28": {
+      "n": 472,
+      "n429": 0,
+      "rate": 0.0,
+      "first429_within_day_cum": null,
+      "day_first_request_is_429": false,
+      "partial_day": false
+    },
+    "2026-09-29": {
+      "n": 234,
+      "n429": 0,
+      "rate": 0.0,
+      "first429_within_day_cum": null,
+      "day_first_request_is_429": false,
+      "partial_day": true
+    }
+  },
+  "hourly_429_rate_pct": {
+    "pooled": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      17.53,
+      18.75,
+      23.75,
+      44.3,
+      46.84,
+      46.84,
+      45.57,
+      45.68,
+      46.84,
+      49.38,
+      47.67,
+      55.0,
+      55.56,
+      57.14
+    ],
+    "quota_dirty_days_only": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      43.59,
+      46.15,
+      46.34,
+      87.5,
+      94.87,
+      90.24,
+      92.31,
+      90.24,
+      94.87,
+      97.56,
+      89.13,
+      91.67,
+      93.22,
+      96.55
+    ],
+    "other_days_only": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "quota_dirty_days": [
+    "2026-09-24",
+    "2026-09-25",
+    "2026-09-27"
+  ],
+  "provider_incident_day": [
+    "2026-09-28"
+  ],
+  "quiet_days": [
+    "2026-09-26",
+    "2026-09-29"
+  ]
+}

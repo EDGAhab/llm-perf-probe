@@ -1,0 +1,27 @@
+# live measurement log (keeps growing; never publish)
+/data/probe.jsonl
+/data/probe_stderr.log
+__pycache__/
+*.pyc
+# local backups and intermediate drafts
+probe.py.bak*
+abstract_draft_*.md
+stats_20260927.*
+verification_20260927.md
+paper/gen_figs.py
+paper/writer_brief*.md
+paper/analysis_slow_samples_output.txt
+# TeX build artifacts
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.synctex.gz
+# vendored TeX classes (standard TeX Live ships these)
+paper/*.cls
+paper/*.sty
+paper/*.bst
+paper/xstring.tex

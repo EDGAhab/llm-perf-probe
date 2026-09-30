@@ -1,0 +1,1057 @@
+\documentclass[acmsmall,anonymous,review]{acmart}
+% Microtype font expansion requires scalable (Type1) fonts; this minimal TeX
+% environment only has bitmap Computer Modern, so expansion is disabled.
+% (Protrusion still applies.)
+\microtypesetup{expansion=false}
+
+%% Major revision round 3: 09-28 reclassified as provider-side incident day;
+%% quota-window semantics; co-consumer arithmetic corrected; KM timeouts;
+%% Groq design-flaw admission; title-attribution boundary note.
+%% Target: SIGMETRICS 2027 (POMACS), Measurement & Applied Modeling track
+%% Double-anonymous: no author names anywhere in this draft.
+%% Every number is produced by deterministic scripts from
+%% data/snapshot_20260929.jsonl (frozen, 6604 rows). Nothing is hand-filled.
+
+% \usepackage{lmodern} % disabled: Latin Modern fonts not installed in this
+% minimal TeX environment; Computer Modern (metrically compatible) is used.
+\usepackage{booktabs}
+\usepackage{graphicx}
+
+\setcopyright{none}
+\acmDOI{}
+\acmYear{2026}
+
+\begin{document}
+
+\title{Client-Side Measurement of Free-Tier LLM Inference: Server-Side TTFT
+Tails and Reasoning Overhead across Three Providers}
+
+\author{} % anonymous
+\affiliation{}
+\institution{}
+\city{}
+\country{}
+\email{}
+
+\begin{abstract}
+We set out to measure diurnal structure in free-tier LLM latency and ended
+up measuring our own quota exhaustion instead. From 6,604 client-side probe
+samples (2026-09-25 to 2026-09-29, one request per provider every 3 minutes,
+Groq \texttt{gpt-oss-20b}, Gemini \texttt{flash-lite}, Mistral
+\texttt{ministral-3b}), we report a three-way 429 forensics result:
+Groq's 36.2\% refusal rate is our own 200k/day token-quota exhaustion
+(client-side), the predictable consequence of a probe design that
+oversubscribed the token budget by 1.52$\times$ (mean 631.3
+tokens/request gives $\sim$317 requests/day against a 480/day cadence);
+Gemini's 23.6\% refusals are free-tier request-quota exhaustion, episodic
+by day, with the probe's own $\sim$480 requests/day unable to exhaust the
+500/day limit alone and per-day cumulative analysis mathematically
+requiring a co-consumer, consistent with concurrent Gemini traffic in
+other experiments' logs on the same machine; Mistral's single 429 is a
+genuine provider-side \texttt{backend\_out\_of\_capacity}. A fourth
+phenomenon is genuinely provider-side: on 09-28 Gemini returned 107
+HTTP~5xx, 11 timeouts, and 71 slow samples with zero 429s, a 5xx storm
+peaking 06:00--09:00 PDT followed by a slow-tail episode peaking
+11:00--14:00 PDT, two sequential events. This forces an explicit
+retraction: our earlier headline, counting refusals as failures, that
+Gemini daytime service is much worse than nighttime, was a quota artifact.
+The smooth aggregate hourly 429 gradient is a mixture artifact of
+averaging three quota-dirty days with a provider-incident day and two
+quiet days; per-day analysis is the correct view. What survives is the fat
+tail among \emph{successful} requests: 9.8\% of successful Gemini samples
+exceed 10~s TTFT (151 of 1,547; p99 44.8~s, 95\% CI [31.7, 61.8]~s; 12~h
+bins swing 2.3\% to 28.8\%). The tail concentrates on the new-schema
+samples (12.92\% vs.\ 6.60\% slow, non-overlapping CIs), so the added
+pre-probe handshake remains a confounder we cannot rule out. On slow
+samples the first byte is late by the full amount while independent
+pre-probe handshake diagnostics are unchanged, which locates the delay
+between the pre-probe handshake and the first streamed byte but rules out
+nothing about the main request's own handshake, upload stalls, TCP
+retransmissions, or provider-edge queueing. Groq pays a median 574~ms
+reasoning-token prefix, about half its visible TTFT; Mistral is essentially
+failure-free at 99.9\% success. The paper's contribution is methodological:
+429 response bodies plus per-day cumulative analysis plus
+cross-experiment logs, as a recipe for separating self-inflicted quota
+exhaustion from genuine provider-side throttling in client-side API
+measurement, and a cautionary tale about shared credentials. All results
+are free-tier only and client-clock measured.
+\end{abstract}
+
+\ccsdesc[500]{Computer systems organization~Dependability and fault tolerance}
+\ccsdesc[300]{Networks~Network measurement}
+\ccsdesc[300]{Computing methodologies~Machine learning}
+
+\keywords{LLM inference, time to first token, tail latency, API measurement,
+rate limiting, free tier}
+
+\maketitle
+
+\begin{quote}
+\textbf{Use of generative AI.}
+Per the ACM Policy on Authorship, the authors disclose that generative AI
+was used in the preparation of this manuscript: the AI system generated
+part of the paper content, including analysis code and draft text
+(option~(c)), which the authors have reviewed and for which they take full
+responsibility.
+\end{quote}
+
+\section{Introduction}
+
+Large language model inference is increasingly consumed as a remote API
+rather than run locally, and the latency a client actually experiences is
+shaped as much by serving infrastructure, queueing, throttling, and network
+path as by the model itself. Server-side serving systems have been studied
+extensively~\cite{vllm,sarathi,distserve,splitwise}, but those studies
+instrument the serving stack itself. The systems literature has long
+treated tail latency as the metric that matters at scale~\cite{tail-at-scale}.
+Far less is published about what a plain API client observes over time: the
+distribution of time-to-first-token (TTFT), how reasoning models inflate
+TTFT with hidden tokens, and how often free-tier requests are simply
+refused with HTTP~429.
+
+We report a client-side measurement campaign that probes three free-tier
+LLM inference endpoints every three minutes from a single US West Coast
+vantage point: Groq serving \texttt{gpt-oss-20b}, Google serving
+\texttt{gemini-flash-lite-latest}, and Mistral serving
+\texttt{ministral-3b-latest}~\cite{gpt-oss-card,gemini-flashlite,ministral3b}.
+Over 4.6 days (2026-09-25 to 2026-09-29) we collected 6,604 probe samples
+with a fixed short prompt, timing TTFT from immediately before connection
+setup and recording per-chunk arrival times, DNS/TCP/TLS phase timings (added
+2026-09-27), and error bodies. All statistics in this paper are computed from
+a single frozen snapshot of that dataset by deterministic scripts; the live
+probe continues to run but is excluded from every number reported here.
+
+We set out to look for diurnal structure. Instead, the campaign's clearest
+signal turned out to be our own quota exhaustion, and the paper that says so
+plainly is the useful one. Our findings are:
+
+\begin{itemize}
+\item \textbf{429 forensics: we measured our own quota exhaustion.}
+Response bodies, per-day cumulative analysis, and cross-experiment logs
+give a three-way attribution.
+Groq's 36.2\% refusal rate is our own 200k/day token-quota exhaustion
+(client-side): all 433 recorded bodies name \texttt{tokens per day (TPD)}
+with limit 200,000 and used/limit median 0.9977, while per-minute and
+per-request headers on the same responses show remaining headroom. We
+report this as a design flaw, not a discovery: at a measured mean of 631.3
+tokens/request, the 200k budget covers only $\sim$317 requests/day against
+our 480/day cadence, a 1.52$\times$ oversubscription baked into the probe
+design (\S\ref{sec:limit}).
+Gemini's 23.6\% refusals are free-tier request-quota exhaustion:
+all 254 recorded bodies name
+\texttt{generate\_content\_free\_tier\_requests} with limit 500, episodic
+by day (Table~\ref{tab:gemini-daily}: quota-dirty 09-24/25/27, a
+provider-side incident day 09-28 with zero 429s, one quiet day 09-26, and a
+partial day 09-29). The probe's own $\sim$480 requests/day can never
+exhaust the 500/day limit alone, and on the dirty days the first 429
+arrives far below 500 (at the probe's cumulative 264th request on 09-25
+and 197th on 09-27), which mathematically requires a co-consumer. The
+cross-experiment logs are consistent with concurrent Gemini traffic on the
+same machine (\S\ref{sec:429}): 98 pilot plus 400 filedrawer requests
+before the 09-24 window (498/500, with a gap of 2 we retain rather than
+fill), and timestamp-aligned pre-first-429 counts of 279 + 196 = 475 on
+09-27; on 09-25 only $\sim$305 pre-wall requests are identifiable once the
+mixed-model specbench log is correctly counted, leaving a gap we do not
+close. Same-key identity is not proven, and whether refused requests count
+toward the daily quota is unknowable from the client side. The refusal
+mechanism itself looks like a rolling window or token bucket inside a
+PDT-day budget envelope (hourly 429 rates oscillate and never lock at
+100\%; dirty-day 429s run until 23:56--23:58 and resume at $\sim$00:00);
+the forensics does not depend on the reset-time assumption, which official
+documentation does not confirm.
+Mistral's single 429 is the contrast case: a genuine provider-side
+\texttt{backend\_out\_of\_capacity} (code 3505).
+
+\item \textbf{Withdrawn headline, kept as a cautionary case.} We previously
+reported, counting refusals as failures, that Gemini daytime service is
+much worse than nighttime (P(bad outcome) 49.5\% vs.\ 8.7\%). We withdraw
+that claim and keep the episode as a methodology caution: the day/night
+split is confounded by which days were quota-dirty, and with only one
+fully clean day (09-26) the day/night slow fractions among successful
+requests show no pattern (2.51\% [1.08, 5.75] vs.\ 2.14\% [0.99, 4.60],
+overlapping CIs); 09-28's elevated slow fractions (14.95\% [9.42, 22.92]
+vs.\ 22.27\% [17.53, 27.86]) coincide with its provider-side incident, not
+diurnal structure. The smooth aggregate hourly 429 gradient is a mixture
+artifact of averaging three quota-dirty days with a provider-incident day
+and two quiet days, not a daily service window. Per-day analysis is the
+correct view; all-request outcome rates measure our quota consumption, not
+provider service quality.
+
+\item \textbf{Fat tail among successful requests.} What survives is the
+fat-tail result: 9.8\% of successful Gemini samples exceed 10~s TTFT (151
+of 1,547; p99 44.8~s, 95\% CI [31.7, 61.8]~s; max 82.4~s), and 16 further
+Gemini requests hit our 90~s client timeout (treated as right-censored in
+\S\ref{sec:ttft}). The tail is episodic and bursty: 12~h slow-sample bins
+swing from 2.3\% to 28.8\%, with a variance-to-mean ratio of 11.89 over
+3~h blocks. It concentrates on the new-schema samples (12.92\% [10.74,
+15.47] vs.\ 6.60\% [5.05, 8.57] slow, non-overlapping CIs), so the added
+pre-probe handshake is a confounder we cannot rule out.
+
+\item \textbf{First byte late by the full amount, with explicit limits.}
+Connection-phase instrumentation shows that on Gemini's slow samples,
+connection setup is a median 127~ms, a median per-sample share of 0.7\% of
+TTFT, and the first SSE line arrives late by the full amount on slow
+samples while independent pre-probe handshake diagnostics are unchanged.
+This locates the delay between the independent pre-probe handshake and the
+first SSE line of the main request; it rules out nothing about the main
+request's own handshake, request-upload stalls, TCP retransmission
+timeouts, or provider-edge queueing. See \S\ref{sec:method} for the three
+measurement gaps behind this framing.
+
+\item \textbf{Reasoning tokens dominate Groq's TTFT.} Groq's
+\texttt{gpt-oss-20b} (default reasoning effort) emits a median 504
+SSE events carrying reasoning deltas before the first visible token,
+contributing a median 574~ms [545.3, 590.6], roughly half of its visible
+TTFT. This is a client-visible cost of reasoning models that
+server-throughput benchmarks do not capture.
+
+\item \textbf{Chunking strategies diverge by an order of magnitude.}
+Gemini flushes a median 3 large chunks per response (median inter-chunk gap
+75.4~ms); Groq and Mistral emit 30+ micro-chunks (sub-millisecond median
+gaps, a client-buffering/SSE-coalescing artifact rather than true token
+timing). Client-side streaming logic must therefore be provider-specific.
+(Here and throughout, a ``chunk'' is one SSE \texttt{data:} event, not one
+token.)
+
+\item \textbf{All-request success curves.} Counting refusals as
+never-arriving, P(first visible token within 2~s) is 0.56 (Gemini), 0.63
+(Groq), 0.99 (Mistral); within 10~s, 0.63, 0.64, 1.00. Mistral's success
+rate is 99.9\%. Error bodies also reveal the served Gemini model as
+\texttt{gemini-3.5-flash-lite} behind the requested
+\texttt{-latest} alias.
+\end{itemize}
+
+This is a measurement-methods paper: our contribution is a 429 forensics
+recipe (response bodies plus per-day cumulative analysis plus
+cross-experiment logs) for separating self-inflicted quota exhaustion from
+genuine provider-side throttling, a cautionary tale about shared
+credentials in client-side measurement, and the surviving distributional
+facts above, with explicit limits on what a single vantage point can claim.
+A note on the title, which is fixed by abstract registration: its
+``server-side'' phrasing claims more than the body can support, and we
+keep it verbatim only because it is locked. The paper's own attribution
+boundary is explicit throughout: a single client vantage point cannot
+separate provider-side queueing from network effects, and we claim no
+server-side mechanism for the tail (see \S\ref{sec:method} and
+\S\ref{sec:limit}).
+
+\section{Related Work}
+
+\paragraph{LLM serving systems.}
+A large systems literature optimizes the serving stack: vLLM introduced
+PagedAttention for KV-cache management~\cite{vllm}; Sarathi added chunked
+prefills and stall-free scheduling~\cite{sarathi}; DistServe disaggregated
+prefill and decoding~\cite{distserve}; Splitwise split the two phases across
+heterogeneous hardware~\cite{splitwise}. These papers instrument the server
+and report throughput, goodput, or per-token latency under controlled load.
+Our vantage point is complementary: we measure what an unaffiliated client
+sees, including queueing, throttling, and network effects that server-side
+studies hold fixed.
+
+\paragraph{Reasoning models and TTFT.}
+The DeepSeek-R1 report~\cite{deepseek-r1} and the OpenAI o1 system
+card~\cite{o1-card} document the accuracy gains of long chain-of-thought
+reasoning; test-time scaling work such as s1~\cite{s1} shows reasoning
+effort can be explicitly budgeted, and OpenAI's gpt-oss
+announcement~\cite{gpt-oss-card} describes the open-weight reasoning models
+we probe via Groq. These reports characterize reasoning in terms of
+benchmark accuracy and token counts, not client-visible latency. We quantify the TTFT cost directly: on Groq, the
+median reasoning prefix is 504 SSE events / 574~ms before any user-visible
+token.
+
+\paragraph{API rate limiting.}
+Provider documentation specifies the quota envelopes clients operate
+under~\cite{groq-ratelimits,google-ratelimits,mistral-ratelimits}, but the
+\emph{realized} refusal rate and its time structure are rarely measured from
+outside. We report realized 429 rates of 36.2\% (Groq) and 23.6\% (Gemini)
+and identify the actual quota mechanisms from error bodies: our own daily
+token quota on Groq, the free-tier request quota on Gemini, and a genuine
+capacity shortage for Mistral's single refusal.
+
+\paragraph{Client-side Internet measurement.}
+Active probing from fixed vantage points is a long-established methodology:
+the RIPE Atlas platform underpins continuous Internet measurement, prior
+work has quantified how concurrent measurements can distort latency
+reports~\cite{ripe-atlas-imc15}, and longitudinal probing studies have
+documented calibration and sampling pitfalls~\cite{ripe-atlas-ccr15}.
+Commercial benchmarking efforts such as Artificial Analysis run continuous
+cross-provider TTFT comparisons, multiple runs per day with a 72~h median
+per their methodology page~\cite{artificial-analysis}; \texttt{llmperf} is
+the one-shot complement~\cite{llmperf}. Our prober is a minimal instance of
+the same idea applied to LLM APIs: fixed prompt, fixed cadence, client-clock
+timestamps, and, unusually for API studies, explicit decomposition of
+connection setup from delay before the first byte.
+
+\section{Methodology}
+\label{sec:method}
+
+\paragraph{Probe design.}
+A single Python prober issues one streaming chat-completion request to each
+of the three providers every 3 minutes (cron-scheduled). Probing within a
+round is serial in a fixed order (Groq, then Gemini, then Mistral), not
+simultaneous: the within-round timestamp spread is median 11.3~s (p90
+18.2~s, max 102.3~s). The order is fixed, not randomized; order effects
+cannot be excluded and this is a limitation (see \S\ref{sec:limit}).
+Reconstructing rounds from timestamps gives 2,200 complete rounds (4
+preamble rows excluded); two genuine round overlaps occurred (38.7~s and
+31.2~s, both 2026-09-28) plus two timestamp inversions at round boundaries,
+and cron start gaps are median 180.5~s (p5 118.8, p95 242.6). The prompt is
+fixed and short (a one-sentence factual question), temperature 0 and
+\texttt{max\_tokens}=1024 on all three providers, identical across providers
+and over time. Each run appends one JSON line per provider to a log. The
+prober uses only free-tier credentials; on HTTP~429/5xx or timeout it logs
+an error line and moves on without retrying. The Groq and Gemini credentials
+are shared with a second experiment running on the same machine
+(\texttt{llm-judge-selfpref}); its traffic counts against the same quota
+envelopes, which matters for the 429 forensics in \S\ref{sec:429}.
+
+\paragraph{A design flaw we disclose: the Groq token budget.}
+At a measured mean of 631.3 tokens per successful Groq request
+(\S\ref{sec:429}), the 200,000/day token quota covers only $\sim$317
+requests/day, well below our 480/day cadence: the probe design
+oversubscribed Groq's token budget by 1.52$\times$ from the start. Groq's
+36.2\% refusal rate is therefore a design artifact, reported here as a
+methodology lesson (meter your own quota before claiming provider
+patterns), not a provider finding. All Groq latency results are conditional
+on operating near our own quota ceiling.
+
+\paragraph{Timing.}
+TTFT is timed client-side from immediately \emph{before} connection setup
+(DNS resolution included) to the arrival of the first token. We record two
+TTFTs: \texttt{ttft\_any\_ms}, the first token of \emph{any} kind (including
+reasoning/thinking chunks), and \texttt{ttft\_ms}, the first
+\emph{visible} content token. Their difference is the client-visible
+reasoning delay. We also record \texttt{t\_first\_line\_ms}, the arrival of
+the first SSE line of any kind. A ``chunk'' throughout this paper is one SSE
+\texttt{data:} event, not one token; per-chunk arrival timestamps give
+inter-chunk latency distributions over content chunks. The sub-millisecond
+median inter-chunk gaps observed on Groq and Mistral are a
+client-buffering/SSE-coalescing artifact (multiple SSE events routinely
+arrive in a single TCP read), not true per-token timing. A 90~s client
+timeout bounds every request.
+
+\paragraph{Three first-byte measurement gaps.}
+The first-byte evidence in \S\ref{sec:tail} is purely descriptive, framed
+by three gaps the reader must keep in mind.
+(a) The connection-phase diagnostics are separate lightweight pre-probe
+handshakes issued on an \emph{independent} connection before each
+provider's main request, not the main request's own handshake. A normal
+pre-probe handshake cannot exonerate the main request's handshake.
+(b) What we call ``first byte'' is the arrival of the first SSE
+\texttt{data:} line, not the HTTP response headers. We cannot distinguish
+pre-admission queueing from post-admission slow generation; no
+time-to-headers was recorded.
+(c) On Gemini, \texttt{t\_first\_line\_ms} equals \texttt{ttft\_ms} on
+100\% of rows (151/151 slow, 1,396/1,396 non-slow), which is expected
+because no reasoning or heartbeat events precede content on that endpoint;
+the identity carries no evidential weight as a ``first byte'' proxy.
+
+\paragraph{Connection-phase instrumentation.}
+On 2026-09-27 we added DNS, TCP-connect, and TLS-handshake timing to the
+prober (3,462 of the 6,604 samples carry these fields, spanning 58.6~h =
+2.4 days). These diagnostics are separate pre-probe handshakes, as noted
+above; they measure path setup cost, not per-request connection reuse.
+
+\paragraph{Dataset and reproducibility.}
+The frozen snapshot analyzed here
+(\path{data/snapshot_20260929.jsonl}), contains 6,604 samples from
+2026-09-25 03:50:28 UTC to 2026-09-29 18:47:58 UTC (4.6 days): 2,200 Groq, 2,203
+Gemini, 2,201 Mistral. Every number, table entry, and figure in this paper
+is produced by deterministic scripts from that file
+(\texttt{stats\_20260929.py} and the analysis and figure scripts in
+\texttt{paper/}, including \texttt{gen\_figs\_rev.py} and
+\texttt{gen\_figs\_quota2.py}); no number is hand-entered. Latency
+statistics are computed over successful requests only (HTTP~200, no error):
+1,403 Groq, 1,547 Gemini, 2,199 Mistral, i.e.\ success rates of 63.8\%,
+70.2\%, and 99.9\%. Percentiles use linear interpolation; standard
+deviations are sample (n--1). Uncertainty intervals are 95\%
+block-bootstrap CIs (3~h blocks, 2,000 replicates, seed 20260929), which
+respect the temporal clustering of slow samples.
+
+\section{Results}
+
+\subsection{TTFT distributions}
+\label{sec:ttft}
+
+Table~\ref{tab:ttft} summarizes the visible-TTFT distribution per provider
+over successful requests, and Figure~\ref{fig:ttft-cdf} shows the CDFs.
+Median TTFT is 646~ms (Mistral), 946~ms (Gemini), and 1,138~ms (Groq),
+each with a tight 95\% block-bootstrap CI: [629.6, 664.0], [916.2, 997.3],
+and [1,106.2, 1,168.7]~ms. The bodies of the distributions are compact
+relative to Gemini's tail (p90: 884~ms, 9,539~ms, 1,405~ms). The tails
+diverge violently. Gemini's p99 is 44.8~s, 95\% CI [31.7, 61.8]~s, and its
+max 82.4~s; 151 of 1,547 successful Gemini samples (9.8\%) exceed 10~s
+(Figure~\ref{fig:gemini-tail}).
+Groq's p99 is 2.0~s [1.7, 2.7]~s (3 samples over 10~s, 0.2\%) and Mistral's
+p99 is 2.1~s [1.6, 3.3]~s (2 samples over 10~s, 0.1\%). The Gemini p99
+interval spans a factor of two: 151 clustered slow samples cannot pin the
+tail precisely (see \S\ref{sec:limit}). Sixteen further Gemini requests
+never produced a token within the 90~s client timeout. Treating them as
+right-censored at $\sim$90~s, a Kaplan--Meier estimate over all 1,563
+requests gives p50 1.1~s, p90 11.8~s, and p95 24.8~s, close to the
+success-only values above: the timeouts are the extreme tail, not a
+separate population, with KM P(T$>$90~s) = 1.02\%. The KM p99 is not
+point-identifiable (1.02\% residual tail mass beyond the largest observed
+completion at 82.7~s), so the practical point estimate is the empirical
+p99 among the 1,547 observed completions, 46.6~s (linear-interpolation p99
+44.8~s, 95\% CI [31.7, 61.8]~s). The censoring is administrative (a fixed
+$\sim$90.2--90.5~s client timeout), hence independent of the latent
+completion time by design; the remaining limit is that KM sees nothing
+beyond the truncation point, so any p99 still requires a tail assumption.
+
+\begin{table}
+\caption{Visible TTFT distribution (ms) over successful requests.
+Percentiles use linear interpolation. 95\% CIs are block-bootstrap (3~h
+blocks, 2,000 replicates).}
+\label{tab:ttft}
+\begin{tabular}{lrrrrrrr}
+\toprule
+provider & n & median & p90 & p99 & mean & max & $>$10\,s \\
+\midrule
+groq    & 1403 & 1,138 & 1,405 & 1,961  & 1,192 & 26,163 & 3 (0.2\%) \\
+gemini  & 1547 &   946 & 9,539 & 44,796 & 3,783 & 82,440 & 151 (9.8\%) \\
+mistral & 2199 &   646 &   884 & 2,054  &   718 & 11,170 & 2 (0.1\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=\columnwidth]{fig/fig_ttft_cdf.pdf}
+\Description{CDF curves of visible time to first token for three providers on a log x-axis; Gemini's curve extends furthest right.}
+\caption{CDF of visible TTFT (successful requests, log x-axis). Gemini's
+tail extends two orders of magnitude further than the other providers'.}
+\label{fig:ttft-cdf}
+\end{figure}
+
+Latency statistics over successful requests silently drop every refused
+request. Figure~\ref{fig:success} plots the all-request success curve
+P(first visible token within $t$ seconds), counting HTTP~429, 5xx, and
+timeouts as never-arriving: the valid SLO view. At $t=2$~s the curves sit
+at 0.564 (Gemini), 0.631 (Groq), 0.989 (Mistral); at $t=3$~s, 0.581, 0.635,
+0.993; at $t=10$~s, 0.634, 0.636, 0.998; at $t=60$~s, 0.700, 0.638, 0.999.
+Groq's curve plateaus at its 36.2\% refusal rate: no amount of waiting
+recovers a refused request. Among successful Gemini samples, 19.7\% exceed
+2~s and 17.3\% exceed 3~s TTFT.
+
+\begin{figure}
+\centering
+\includegraphics[width=\columnwidth]{fig/fig_success_curve.pdf}
+\Description{Three rising curves showing probability of first visible token within t seconds; Mistral near 1.0, Groq plateauing at 0.64, Gemini at 0.63.}
+\caption{All-request P(first visible token within $t$) per provider:
+HTTP~429, 5xx, and timeouts counted as never-arriving. At $t=2$~s: 0.564
+(Gemini), 0.631 (Groq), 0.989 (Mistral); at $t=10$~s: 0.634, 0.636, 0.998.
+Groq's curve plateaus at its 36.2\% refusal rate.}
+\label{fig:success}
+\end{figure}
+
+The practical reading, counting refusals as never-arriving: the 2~s success probabilities
+are 0.56 (Gemini), 0.63 (Groq), and 0.99 (Mistral).
+
+\subsection{Reasoning-token overhead}
+
+Groq's \texttt{gpt-oss-20b} is a reasoning model: it emits thinking chunks
+before any visible content. The gap \texttt{ttft\_ms} $-$ \texttt{ttft\_any\_ms}
+measures this client-visible reasoning delay: median 574~ms, 95\% CI
+[545.3, 590.6] (p90 735~ms, mean 573~ms), against a median visible TTFT of
+1,138~ms. Roughly half of what the client perceives as ``time to first
+token'' is hidden reasoning. The median reasoning prefix is 504 SSE events
+carrying reasoning deltas (p90 575); \texttt{reasoning\_effort} was left at
+its default (unset). Gemini and Mistral show no measurable gap between
+\texttt{ttft\_any\_ms} and \texttt{ttft\_ms} in this trace (median 0.0~ms
+and 0.6~ms). We did not record Gemini thinking-token counts, so the
+absence of a streamed thinking prefix must not be read as ``no reasoning'',
+only as no client-visible reasoning stream. Server-throughput benchmarks
+report tokens per second and rarely separate reasoning tokens from visible
+ones; from the client's perspective the distinction is the difference
+between a 0.6~s and a 1.1~s first paint.
+
+\subsection{Chunking strategies diverge}
+
+The three providers frame their SSE streams very differently
+(Table~\ref{tab:chunks}). Gemini flushes a median of 3 large content
+chunks per response (mean 2.9); Groq streams a median 37 micro-chunks and
+Mistral 31. The inter-chunk latency distributions reflect this: median gap
+is 75.4~ms on Gemini, while the sub-millisecond median gaps on Groq and
+Mistral are the SSE-coalescing artifact described in \S\ref{sec:method},
+not evidence of true per-token streaming (omitted from the table). Any
+client-side rendering, buffering, or ``streaming UX'' logic must be
+provider-specific; a single chunk-handling policy will misbehave on at
+least one of the three.
+
+\begin{table}
+\caption{Chunking behavior over successful requests. A ``chunk'' is one SSE
+\texttt{data:} event. Sub-millisecond median inter-chunk gaps on Groq and
+Mistral are omitted (n/a): they are a client-side SSE-coalescing artifact,
+not true token timing (see \S\ref{sec:method}).}
+\label{tab:chunks}
+\begin{tabular}{lrrrrr}
+\toprule
+provider & \multicolumn{3}{c}{content chunks} & \multicolumn{2}{c}{inter-chunk gap (ms)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-6}
+ & median & p90 & mean & median & p99 \\
+\midrule
+groq    & 37 & 39 & 37.5 & n/a & 7.7 \\
+gemini  &  3 &  3 &  2.9 & 75.40 & 293.8 \\
+mistral & 31 & 31 & 30.4 & n/a & 103.7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The Gemini fat tail: first byte late by the full amount}
+\label{sec:tail}
+
+A 10~s+ TTFT could in principle come from the client's network path rather
+than anything downstream. Two descriptive checks locate the delay, framed
+by the measurement gaps of \S\ref{sec:method}. First, the
+connection-phase instrumentation (3,462 new-schema samples) shows that on
+Gemini's 100 slow samples (TTFT $>$ 10~s) in that subsample, median
+\texttt{conn\_setup} is 127~ms against median TTFT 22.9~s (max 82.4~s): a
+median per-sample share of 0.7\% of TTFT (Table~\ref{tab:conn}). Across all
+new-schema successful samples, median \texttt{conn\_setup} is 131~ms
+(Groq), 126~ms (Gemini), and 125~ms (Mistral): a median per-sample share of
+11.9\%, 13.3\%, and 20.3\% of TTFT respectively. Connection setup is
+modest and similar across providers in our trace. Second, the first
+SSE line arrives late by the full amount on slow samples, while the
+independent pre-probe handshake diagnostics are unchanged slow versus
+non-slow (median dns 0.4 vs.\ 0.3~ms, tcp 56.0 vs.\ 55.9~ms, tls 69.5
+vs.\ 69.5~ms).
+
+We phrase this carefully: the delay accrues between the independent
+pre-probe handshake and the first SSE line of the main request, downstream
+of the client-observed handshake. It rules out a stretching connection
+phase but nothing else. Explicitly not ruled out: the main request's own
+handshake (the diagnostics are on a separate connection), request-upload
+stalls, TCP retransmission timeouts on the main request, and queueing at
+the provider edge or frontend before the request reaches the model. We
+claim no server-side mechanism; a single client vantage point cannot
+separate those.
+
+\begin{table}
+\caption{Connection-phase medians over new-schema successful samples. The
+handshake diagnostics come from a separate pre-probe connection, not the
+main request's own connection. Connection setup is a median per-sample
+share of 11.9\% (Groq), 13.3\% (Gemini), and 20.3\% (Mistral) of TTFT; on
+Gemini slow samples it is 127~ms against 22.9~s TTFT (0.7\%). Pre-probe
+diagnostics are unchanged slow vs.\ non-slow on Gemini (dns 0.4 vs.\
+0.3~ms, tcp 56.0 vs.\ 55.9~ms, tls 69.5 vs.\ 69.5~ms).}
+\label{tab:conn}
+\begin{tabular}{lrrrrrrr}
+\toprule
+sample set & n & dns & tcp & tls & conn & TTFT & conn share \\
+ & & \multicolumn{4}{c}{(ms, medians)} & (median) & of TTFT \\
+\midrule
+Groq (all) & 721 & 2.3 & 56.9 & 70.7 & 131 & 1,176~ms & 11.9\% \\
+Gemini (all) & 773 & 0.3 & 55.9 & 69.5 & 126 & 998~ms & 13.3\% \\
+Mistral (all) & 1151 & 0.3 & 54.6 & 69.2 & 125 & 653~ms & 20.3\% \\
+Gemini slow ($>$10~s) & 100 & 0.4 & 56.0 & 69.5 & 127 & 22.9~s & 0.7\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=\columnwidth]{fig/fig_gemini_tail.pdf}
+\Description{Histogram of Gemini TTFT on log bins with a dashed line at 10 seconds; 9.8 percent of samples exceed it.}
+\caption{Histogram of Gemini visible TTFT (successful requests, log
+bins). 151 of 1,547 samples (9.8\%) exceed 10~s (dashed line).}
+\label{fig:gemini-tail}
+\end{figure}
+
+Same-round pairing sharpens the picture without identifying a mechanism.
+Reconstructing 2,200 complete probe rounds, we compare the 151 rounds in
+which Gemini is slow against 151 hour-matched control rounds. When Gemini
+is slow, its same-round peers are not slow: 0 of 151 Groq and 0 of 151
+Mistral samples exceed 10~s, and peer medians (Groq 1,138.9~ms, Mistral
+714.9~ms) match the hour-matched controls (1,135.8~ms, 647.3~ms). There is
+no latency contagion across providers. The only co-occurrence is
+descriptive: Groq errored in 66 of 151 slow rounds (43.7\%, all HTTP~429)
+versus 45 of 151 in the control (29.8\%). A block permutation test
+(permuting slow/control labels within PDT-day $\times$ 3~h blocks, 2,000
+replicates, seed 20260930) gives p~=~0.3608: after conditioning on
+day and block, the elevation vanishes. It was day-level co-clustering:
+slow Gemini rounds concentrate on 09-28 (71 of the 151 slow samples), the
+provider-incident day, with most of the rest on the quota-dirty days 09-25
+(40) and 09-27 (20), when Groq 429s were high anyway. No within-block
+same-round association remains, and the control was hour-matched only, not
+day-matched, so we report the elevation as purely descriptive and claim no
+mechanism.
+
+\subsection{429 forensics: our own quota exhaustion, episodic by day}
+\label{sec:429}
+
+Refusals are a first-order feature of the free-tier experience
+(Table~\ref{tab:errors}): 36.2\% of Groq requests and 23.6\% of Gemini
+requests end in HTTP~429; Gemini additionally returns 5.4\% HTTP~5xx and
+0.7\% timeouts (16 requests). Mistral refused exactly 1 of 2,201 requests
+with HTTP~429, plus one \texttt{RemoteDisconnected} exception. Error
+bodies, available from 2026-09-27 onward (433 of 797 Groq and 254 of 520
+Gemini 429s; the earlier 429s predate the body-recording schema), identify
+the actual mechanisms.
+
+\paragraph{Groq: our own token-quota exhaustion (client-side).}
+All 433 recorded Groq bodies name \texttt{tokens per day (TPD)} with limit
+200,000; the used/limit ratio has median 0.9977 (p10 0.9964, p90 0.9988),
+with used counts 198,886--199,997 (median 199,535) against median requested
+649 tokens. Per-minute and per-request headers on the same responses show
+remaining headroom (about 1,000 requests and 8,000 tokens), so only the
+daily token quota binds. Our measured daily burn (successful rows only)
+runs 151k to 206k tokens/day across the window, consistent with the
+provider's used counter; we report only the range, not per-day burn/count
+pairs, because those burn totals were binned by UTC day while every
+request count in this paper is binned by PDT day, and the two cannot be
+paired day by day. (An earlier draft reported 331 requests for 09-26, a
+UTC-day-binned count mixed with PDT-day-binned rates; the whole-paper
+convention is PDT, giving 357 successes and a 25.62\% 429 rate.) At the
+measured mean of 631.3 tokens per successful request, $\sim$317
+requests/day would already exhaust the quota, so the 480/day cadence is
+exactly the 1.52$\times$ oversubscription disclosed as a design flaw in
+\S\ref{sec:method}. Per-PDT-day 429 rates are
+0\% (09-24), 48.5\% (09-25), 25.6\% (09-26), 41.2\% (09-27), 35.8\%
+(09-28), and 33.3\% (09-29); the hourly 429 rate sits at 27.5--48.2\%
+across the six days and never reaches 100\%, consistent with a
+rolling-window or token-bucket refusal mechanism rather than a hard gate.
+A caveat on the quota boundary: it presumably resets on Groq's own
+boundary, likely UTC midnight, while we bin by PDT, which blurs the edges.
+A caveat on reconciliation: the second experiment on the same machine also
+consumed Groq (100 generation requests inside the probe window, 98 of them
+on 09-25), and the probe's burn counts successful rows only, so the
+provider's used counter cannot be fully reconciled from our side. This is a
+client-side quota either way: Groq's latency and tail results in this paper
+are conditional on operating near our own quota ceiling, and a different
+key or tier would show a different refusal pattern.
+
+\paragraph{Gemini: free-tier request quota, episodic by day.}
+All 254 recorded Gemini bodies name the metric
+\texttt{generate\_content\_free\_tier\_requests} with limit 500, and name
+the concrete served model \texttt{gemini-3.5-flash-lite} behind the
+requested \texttt{gemini-flash-lite-latest} alias (successful rows report
+the alias): a \texttt{-latest} alias limitation we disclose here. The
+hourly shape looks like a gradient (0\% at 00:00--09:00 PDT, about 18\% at
+10:00, rising to 55--57\% at 21:00--23:00), but that gradient is a
+mixture artifact: it held only on three of six days. Per-day 429 rates are
+89.4\%, 43.1\%, 0\%, 53.9\%, 0\%, 0\% (09-24 through 09-29;
+Figure~\ref{fig:quota-daily}). Three days are quota-dirty (09-24/25/27);
+09-28 has zero 429s but is a provider-side incident day (107 5xx, 11
+timeouts, 71 slow samples, analyzed below), not a clean day; 09-26 is the
+single fully quiet day and 09-29 a partial one. On the three quota-dirty
+days the hourly 429 rates run 43--97\% at 10:00--23:00; every other day is
+flat at 0.00\% 429 in every hour (Figure~\ref{fig:quota-mixture}). This is
+episodic contamination by day, not a stable daily window.
+
+The correct view is per-day cumulative analysis
+(Table~\ref{tab:gemini-daily}). On 09-24 the probe's very first request of
+the window (window opens 20:50 PDT, partial day) is already a 429. On
+09-25 the first 429 arrives at the probe's own cumulative 264th request of
+the day; on 09-27, at the 197th. The probe sends $\sim$480 requests/day
+and can never exhaust the 500/day limit alone (the quiet day proves it),
+so first-429s arriving far below 500 mathematically require a
+co-consumer. The cross-experiment logs are consistent with concurrent
+Gemini traffic on the same machine. On 09-24 the
+\texttt{llm-judge-selfpref} pilot made 98 Gemini requests (20 generations +
+78 judgments, 01:24--01:53 PDT) and \texttt{filedrawer} made 400
+\texttt{gemini-flash-lite-latest} calls (02:01--02:43 PDT), all before the
+probe window opened: 98 + 400 = 498 of the 500 daily free-tier requests,
+consistent with the probe's first request at 20:50 PDT already being a
+429. The remaining gap of 2 we retain rather than fill (retries or
+unlogged traffic are possible; we do not invent them). On 09-27,
+timestamp-aligning filedrawer's 300 Gemini calls against the probe's first
+429 (10:04:45 PDT, probe cumulative \#197) gives 279 pre-wall filedrawer
+rows plus 196 pre-wall probe requests, 475 of 500. On 09-25 the arithmetic
+is weaker than we previously reported: specbench's 235 log rows for the
+day are mixed-model (45 gemini, 35 groq, 155 mistral), i.e.\ about 75
+Gemini API calls, not 235; of specbench's 37 own 429s that day, 33 are
+Groq's and only 4 are Gemini's; and 8 of the 45 Gemini rows post-date the
+probe's first 429 (13:10:58 PDT). Timestamp-aligned, the identifiable
+pre-wall consumption is about 263 (probe) + 42 (specbench) $\approx$ 305,
+far below 500, and the gap is unexplained. Shared Gemini pressure is still
+evident in specbench's own log (its 4 Gemini 429s, the first at 13:32:30
+PDT, after the probe's first 429 at 13:10:58 PDT), but those 4 refusals
+cannot supply the missing $\sim$195 requests: the near-500 summation does
+not hold and we leave the gap open. The judge's full run
+(started 2026-09-25 18:25 PDT) skipped Gemini entirely (``key saturated
+per probe''), making only 100 Groq and 160 Mistral in-window requests. The
+plain caveat: these logs prove concurrent Gemini API traffic, not same-key
+identity; whether refused requests or 5xx responses count toward the daily
+request quota is a server-side accounting choice invisible from the client
+side; and the PDT-calendar-day quota-reset assumption is unconfirmed by
+official documentation. The 498/500 arithmetic is strong corroboration, not
+proof.
+
+\paragraph{Quota-window semantics: rolling refusal inside a daily envelope.}
+The refusal mechanism does not look like a hard gate at a fixed reset
+time. Groq's hourly 429 rate oscillates between 27.5\% and 48.2\% across
+the six days and never locks at 100\%; on Gemini's dirty days the hourly
+429 rate sits at 87--97.6\% but never reaches 100\% either, with 10
+requests succeeding interspersed through 09-25's dirty stretch. Dirty-day
+429s do not stop on their own before midnight: the last 429s land at
+23:56--23:58 PDT on all three dirty days, with clean traffic resuming at
+$\sim$00:00--00:02. The pattern is a rolling window or token bucket doing
+the refusing, inside a budget envelope that resets on a PDT-day boundary.
+Our forensics does not depend on the reset-time assumption: response
+bodies name the quota metric and limit directly, cumulative counting only
+needs the envelope to be roughly day-shaped (which the midnight boundary
+evidence supports), and the cross-log corroboration is timestamp-aligned,
+not reset-aligned. The assumption boundary is explicit: we cannot confirm
+from the client side when, or on what exact boundary, either provider's
+quota day rolls over.
+
+\begin{table}
+\caption{Gemini request outcomes by PDT calendar day (script
+\texttt{analysis\_round3.py}, T1). 09-24 covers only from 20:50 PDT; 09-29
+only through 11:47 PDT. 09-28 is the provider-side incident day: zero 429s
+but 107 5xx, 11 timeouts, and the largest slow-sample count (71).}
+\label{tab:gemini-outcomes}
+\begin{tabular}{lrrrrrr}
+\toprule
+PDT date & total & 200 & 429 & 5xx & timeout & slow $>$10\,s \\
+\midrule
+09-24 (from 20:50) & 66 & 7 & 59 & 0 & 0 & 0 \\
+09-25 & 480 & 264 & 207 & 8 & 1 & 40 \\
+09-26 & 480 & 479 & 0 & 0 & 1 & 11 \\
+09-27 & 471 & 214 & 254 & 0 & 3 & 20 \\
+09-28 & 472 & 354 & 0 & 107 & 11 & 71 \\
+09-29 (through 11:47) & 234 & 229 & 0 & 5 & 0 & 9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{09-28: a provider-side incident day, not a clean day.}
+With zero 429s, 09-28 is the only day whose failures are unambiguously
+provider-side: 107 HTTP~5xx, 11 timeouts, and 71 slow samples out of 472
+requests (Table~\ref{tab:gemini-outcomes}). The incident has internal time
+structure. In the morning (00:00--11:00 PDT: 236 requests, 135 successful,
+90 5xx, 11 timeouts), 5xx errors peak at 06:00--09:00 PDT (19, 19, 20,
+and 19 per hour); the slow-tail episode follows at 11:00--14:00 PDT (10, 14, 8,
+and 9 slow samples per hour). The two peaks do not coincide: the hourly
+5xx and slow-sample counts are essentially uncorrelated (Pearson $-0.07$),
+two sequential events, a 5xx storm followed by a slow tail, not one bad
+stretch. This is the genuine provider-side signal the earlier draft missed
+by filing 09-28 under ``clean'': no client-side quota mechanism produces
+107 5xx with zero 429s.
+
+\begin{table}
+\caption{Gemini HTTP~429 rate by PDT calendar day. First-429 is the
+probe's own cumulative request count within the day at the first refusal.
+09-24 covers only from 20:50 PDT; 09-29 only through 11:47 PDT.}
+\label{tab:gemini-daily}
+\begin{tabular}{lrrrr}
+\toprule
+PDT date & n & 429 & rate & first 429 (probe cum.\ \#) \\
+\midrule
+09-24 (from 20:50) & 66 & 59 & 89.4\% & 1 \\
+09-25 & 480 & 207 & 43.1\% & 264 \\
+09-26 & 480 & 0 & 0.0\% & n/a \\
+09-27 & 471 & 254 & 53.9\% & 197 \\
+09-28 & 472 & 0 & 0.0\% & n/a \\
+09-29 (through 11:47) & 234 & 0 & 0.0\% & n/a \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}
+\centering
+\includegraphics[width=\columnwidth]{fig/fig_quota_daily.pdf}
+\Description{Per-day bars of Gemini HTTP 429 rate: 89.4 percent on Sep 24 (partial day, first request already a 429), 43.1 percent on Sep 25 with first 429 at probe request 264, zero on Sep 26, 53.9 percent on Sep 27 with first 429 at probe request 197, zero on Sep 28 (provider-incident day: 107 5xx, 11 timeouts, 71 slow samples), and zero on Sep 29 (partial day).}
+\caption{Gemini HTTP~429 rate by PDT calendar day (numbers from
+Table~\ref{tab:gemini-daily}). Hatched bars are partial days. Red bars are
+quota-exhausted days; the 09-28 bar (zero 429s) marks the provider-side
+incident day (107 5xx, 11 timeouts, 71 slow samples). On the quota-dirty
+days the probe's own cumulative request count at the first 429 (264, 197)
+lies far below the 500/day free-tier limit, mathematically requiring a
+co-consumer; on 09-24 the probe's first request of the window is already
+a 429. The pattern is episodic by day, not a daily window.}
+\label{fig:quota-daily}
+\end{figure}
+
+\begin{figure}
+\centering
+\includegraphics[width=\columnwidth]{fig/fig_quota_mixture.pdf}
+\Description{Three lines of Gemini hourly 429 rate: pooled rises 0 to 57 percent over the day; quota-dirty-days-only runs 43 to 97 percent from 10:00 to 23:00; all other days (quiet, incident, partial) are flat at zero.}
+\caption{The pooled hourly 429 ``gradient'' is a mixture artifact.
+Pooled over all six days it rises smoothly from 0\% to 57\%; split by
+day-type, the three quota-dirty days carry the whole curve (43--97\% at
+10:00--23:00 PDT) while every other day is flat at 0\% 429 in every hour,
+including the 09-28 provider-incident day (whose failures are 5xx, not
+429s). Averaging episodic contamination into a smooth gradient
+misdescribes the phenomenon.}
+\label{fig:quota-mixture}
+\end{figure}
+
+\paragraph{Mistral: the genuine provider-side contrast.}
+Mistral's single 429 (2026-09-27T13:48:24Z, 822.5~ms) carries the body
+\texttt{\{"type":"backend\_out\_of\_capacity","code":"3505"\}}: not enough
+capacity for the request, retry later. That is what genuine provider-side
+throttling looks like from outside, and it is the contrast case against
+which the other two providers' self-inflicted quota exhaustion should be
+read.
+
+\paragraph{Cautionary case: the withdrawn daytime-degradation headline.}
+We previously reported, counting HTTP~429, 5xx, and timeouts as failed
+outcomes, that Gemini service is much worse in the day than at night
+(P(bad outcome) 49.5\% vs.\ 8.7\%). We withdraw that claim and keep the
+episode as a caution about client-side measurement: it was a quota
+artifact. The day/night split is confounded by which days were
+quota-dirty (the 429s cluster at 10:00--23:00 only on the three dirty
+days), and only one fully quiet day (09-26) remains for a day/night
+comparison among successful requests: 2.51\% [1.08, 5.75] (5/199) for
+00:00--09:00 PDT vs.\ 2.14\% [0.99, 4.60] (6/280) for 10:00--23:00 PDT,
+overlapping intervals and no pattern, descriptive only. (09-28, the other
+zero-429 day, is not a valid control: its elevated slow fractions, 14.95\%
+[9.42, 22.92] (16/107) vs.\ 22.27\% [17.53, 27.86] (55/247), coincide with
+its provider-side incident.) All-request outcome rates in this paper are
+descriptive statistics measuring our quota consumption, not provider
+service quality.
+
+\begin{table}
+\caption{Request outcomes over all 6,604 samples. ``Other'' is the single
+\texttt{RemoteDisconnected} exception.}
+\label{tab:errors}
+\begin{tabular}{lrrrrrr}
+\toprule
+provider & n & 429 & 5xx & timeout & other & success \\
+\midrule
+groq    & 2200 & 797 (36.2\%) & 0 (0.0\%) & 0 (0.0\%) & 0 (0.0\%) & 1403 (63.8\%) \\
+gemini  & 2203 & 520 (23.6\%) & 120 (5.4\%) & 16 (0.7\%) & 0 (0.0\%) & 1547 (70.2\%) \\
+mistral & 2201 & 1 (0.0\%) & 0 (0.0\%) & 0 (0.0\%) & 1 (0.0\%) & 2199 (99.9\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The tail is episodic and bursty}
+\label{sec:temporal}
+
+The Gemini tail is not a stable background rate. Figure~\ref{fig:hourly-tail}a
+plots hourly p90 TTFT and the hourly share of successful samples over 10~s:
+the worst hours are 12:00 PDT (31.6\% slow, p90 25.2~s), 14:00 (27.8\%),
+13:00 (26.3\%; hourly median 4,157.5~ms), 11:00 (23.6\%), and 06:00
+(21.3\%), while hours 1, 16, 18, and 21 have zero slow samples and hours
+5--14 PDT are broadly elevated (at least 9.9\% slow). In 12~h bins the slow
+fraction swings 10.9\%, 22.6\%, 3.4\%, 2.5\%, 8.2\%, 2.3\%, 13.8\%, 28.8\%,
+3.9\%, 5.0\% (Wilson 95\% CIs in Figure~\ref{fig:hourly-tail}b): bursty,
+incident-like episodes, not a persistent rate.
+
+The connection-phase instrumentation change (2026-09-27) falls in the
+middle of bin 4 and is a potential confounder we cannot rule out: the new
+schema added a same-endpoint pre-probe handshake, so instrumentation is
+entangled with the schema change. Splitting successful Gemini samples by
+schema, the slow fraction is 6.60\% [5.05, 8.57] (51/773) on the old schema
+versus 12.92\% [10.74, 15.47] (100/774) on the new schema, with
+non-overlapping CIs. We state this plainly and withdraw any
+trend/step-change interpretation: the first fully new-schema bin is only
+2.33\% slow, and the body medians barely moved (908.7 vs.\ 998.5~ms) while
+the tail split, so there is no simple step-change story; the episodes are
+consistent with provider-side dynamics, though our client-side vantage
+point cannot isolate the mechanism.
+
+Clustering is formal: over 3~h blocks the 151 slow samples have
+variance-to-mean ratio 11.89, and the top 3 blocks hold 43.7\% of them. The
+block-bootstrap 95\% CIs reflect what 151 clustered slow samples
+can pin down: Gemini p99 44,796.3~ms [31,662.8, 61,777.5] and slow fraction
+0.0976 [0.0505, 0.1597] are wide (see \S\ref{sec:limit}).
+
+\begin{figure}
+\centering
+\includegraphics[width=\columnwidth]{fig/fig_gemini_hourly_tail.pdf}
+\Description{Top: hourly p90 TTFT line and slow-fraction bars for Gemini, peaking midday. Bottom: 12-hour slow-fraction bins with confidence intervals, ranging 2.3 to 28.8 percent, showing bursty episodes.}
+\caption{Gemini tail over time (successful samples). Top: hourly p90 TTFT
+(line, log scale) and hourly $>$10~s fraction (bars); worst at 12:00 PDT
+(31.6\% slow, p90 25.2~s). Bottom: 12~h slow-fraction bins with Wilson 95\%
+CIs: the tail is episodic and bursty (2.3\% to 28.8\%), not a persistent
+rate. The dashed line marks the connection-phase instrumentation change;
+it falls mid-bin, and schema instrumentation is a confounder we cannot
+rule out, so no trend or step-change interpretation is offered.}
+\label{fig:hourly-tail}
+\end{figure}
+
+\section{Discussion}
+
+\paragraph{Client-actionable lessons.}
+Five lessons for anyone measuring or consuming LLM APIs from the client
+side. First, meter your own quota before claiming provider patterns: our
+Groq probe oversubscribed its token budget by 1.52$\times$ from day one, a
+design flaw no analysis can fix retroactively, and the analysis that
+caught our other error is per-day cumulative counting, which took minutes
+and would have saved a headline. Second, do
+not average episodic contamination into smooth gradients: the pooled
+hourly 429 curve is a mixture artifact (Figure~\ref{fig:quota-mixture}),
+and per-day splits are the correct view whenever refusals cluster by day.
+Third, report all-request success curves (Figure~\ref{fig:success}) as the
+valid SLO view: latency statistics over successful requests silently drop
+every refused request, and Groq's 2~s success probability is 0.63, not the
+0.99 its successful-request distribution suggests. Fourth, chunking is a
+provider property, not a protocol property: a client that renders Groq's 37
+micro-chunks progressively will show a stuttering UI on Gemini's 3-chunk
+flushes unless it adapts per provider (none of the three providers
+documents its SSE chunking policy, a client-relevant fact). Fifth, budget
+the reasoning prefix: Groq's median 574~ms of hidden reasoning tokens
+should be part of any TTFT SLO for that endpoint, and the
+\texttt{-latest} alias silently resolving to a dated concrete model
+(\texttt{gemini-3.5-flash-lite}) is a client-relevant fact worth checking.
+
+\paragraph{Methodology reuse.}
+The prober is deliberately minimal, a cron job, a fixed prompt, and
+client-clock timestamps, and the connection-phase split required only
+standard socket timing. We believe this pattern (continuous, cheap,
+connection-aware probing) is a useful complement to one-shot benchmark
+runs~\cite{llmperf} for anyone choosing a provider or monitoring an SLA:
+one-shot runs measure the body of the distribution well, but the 9.8\%
+episodic tail we report is invisible without multi-day sampling. Two
+caveats apply to reuse: our tail result is among successful requests only,
+and the schema-change confounding above means any instrumentation change
+mid-campaign must be treated as a potential confounder.
+
+\section{Limitations}
+\label{sec:limit}
+
+\begin{itemize}
+\item \textbf{Single vantage point.} All measurements come from one
+client on the US West Coast. Absolute latencies include a fixed network
+baseline; cross-region or cross-ISP conclusions require separate
+measurement. Relative comparisons across providers from the same vantage
+point are the valid reading.
+
+\item \textbf{Free tier only.} Every number describes the free-tier
+client experience. Paid tiers have different quotas, routing, and
+possibly different serving pools; nothing here transfers to them.
+
+\item \textbf{Fixed, non-randomized probe order.} Providers are probed
+serially in fixed order (Groq, then Gemini, then Mistral) within each
+round. Order effects (e.g., resource contention on the client machine or
+provider-visible request sequencing) cannot be excluded; randomizing the
+order is future work. This cannot be fixed retroactively.
+
+\item \textbf{Client-clock measurement.} TTFT includes DNS, TCP, and TLS
+by design (\S\ref{sec:method}); we decompose the connection phase where
+instrumented but cannot separate server queueing from model execution
+time, and we cannot rule out request-upload stalls, TCP retransmission
+timeouts, or provider-edge queueing on slow samples. See the three
+first-byte gaps in \S\ref{sec:method}.
+
+\item \textbf{Wide tail uncertainty.} The Gemini p99 95\% CI spans 31.7~s
+to 61.8~s and the slow-fraction CI spans 5.1\% to 16.0\%; slow samples are
+strongly clustered (variance-to-mean ratio 11.89 over 3~h blocks), not iid,
+so this snapshot cannot pin the tail precisely.
+
+\item \textbf{Shared credentials.} The Groq and Gemini credentials are
+shared with a second experiment on the same machine
+(\texttt{llm-judge-selfpref}), whose pilot made 98 Gemini requests on
+09-24 before the probe window and whose full run made 100 Groq and 160
+Mistral requests inside the window; additional concurrent Gemini traffic
+was logged by \texttt{filedrawer} and \texttt{specbench}. Its traffic
+counts against the same quota envelopes. In particular, Groq's 36.2\%
+refusal rate reflects our own aggregate burn against a 200k/day token
+quota, and the dirty-day Gemini 429s reflect aggregate free-tier
+request consumption, not a provider baseline. Same-key identity for the
+co-consumers is not proven, and whether refused requests count toward the
+quotas is unknowable from the client side.
+
+\item \textbf{Probe oversubscribed Groq's token budget (design flaw).}
+At a measured mean of 631.3 tokens per successful Groq request, the
+200k/day token quota supports only $\sim$317 requests/day against the
+480/day probe cadence, a 1.52$\times$ oversubscription baked into the
+design. Groq's 36.2\% refusal rate is therefore a property of our prober,
+not of Groq's free tier; a follow-up prober must budget tokens before
+choosing a cadence.
+
+\item \textbf{Quota-window assumption boundary.} The forensics treats the
+quota envelope as roughly day-shaped (429s stop at 23:56--23:58 PDT and
+resume at $\sim$00:00 on dirty days), but the refusal mechanism itself
+looks like a rolling window or token bucket, and official documentation
+does not confirm the reset boundary of either provider's quota metric.
+Cumulative counting and timestamp-aligned cross-log corroboration do not
+depend on the exact reset time, but any claim of the form ``the quota
+reset at midnight'' would go beyond what the client side can verify.
+
+\item \textbf{Serial probing.} Providers are probed serially within each
+round, not simultaneously; two genuine round overlaps (38.7~s, 31.2~s)
+occurred. Same-round peer comparisons are near-simultaneous, not
+simultaneous.
+
+\item \textbf{Model alias.} We requested
+\texttt{gemini-flash-lite-latest}; error bodies reveal the served model as
+\texttt{gemini-3.5-flash-lite}. Results describe the alias as served during
+the window.
+
+\item \textbf{Schema confounding.} The connection-phase instrumentation
+added on 2026-09-27 also added a same-endpoint pre-probe handshake, so
+instrumentation is entangled with the schema change; the old/new schema
+slow-fraction split (6.60\% vs.\ 12.92\%) cannot be given a causal
+interpretation.
+
+\item \textbf{Non-random missingness.} 429/5xx gaps are clustered, so
+latency statistics computed over successful samples only may be biased if
+slow requests are more likely to be refused. The direction of any such
+bias is unknown; Figure~\ref{fig:success} and \S\ref{sec:ttft} address this by
+counting refusals as never-arriving.
+
+\item \textbf{Short window.} 4.6 days cannot establish weekly patterns,
+and the connection-phase subsample covers only 2.4 days. Only one fully
+quiet day (09-26) exists, so day/night comparisons among successful
+requests are descriptive. This paper
+analyzes a frozen snapshot (6,604 rows).
+
+\item \textbf{Fixed models and prompt.} Results are for
+\path{gpt-oss-20b}, \path{gemini-flash-lite-latest}, and
+\path{ministral-3b-latest} on one short prompt. They need not transfer
+to flagship models, long prompts, or non-chat endpoints.
+\end{itemize}
+
+\section{Ethical Considerations}
+
+This study measures public commercial APIs with a synthetic fixed prompt
+(a one-sentence factual question); it involves no human subjects, no
+personal data, and no deception. Request volume is minimal (one request
+per provider per 3 minutes) and failed requests are never retried, so the
+measurement imposes negligible load. No provider terms were circumvented.
+The dataset contains only timestamps, latencies, and model outputs for the
+fixed prompt.
+
+\section{Data Availability}
+
+The measurement code, the frozen snapshot analyzed here
+(\path{data/snapshot_20260929.jsonl}, 6,604 rows, 2026-09-25 03:50:28 UTC to
+2026-09-29 18:47:58 UTC), and all analysis and figure scripts are publicly
+released at \texttt{[REPO\_URL]} and archived at \texttt{[ZENODO\_DOI]}. The release contains
+no credentials: the keys used during measurement were ordinary shared
+free-tier API keys (the same keys whose quota envelopes \S\ref{sec:429}
+analyzes; no per-request key rotation was used), and the repository
+authenticates through short-lived dynamic surrogates so no long-lived
+secret is stored. The live probe log
+(\path{data/probe.jsonl}), which continues to grow, is not part of the
+frozen artifact; every number in this paper comes from the frozen snapshot
+only.
+
+\section{Conclusion}
+
+We set out to find diurnal structure in free-tier LLM latency and found our
+own quota exhaustion instead. From 6,604 client-side probe samples over 4.6
+days, 429 forensics separates self-inflicted quota exhaustion from genuine
+provider-side throttling: Groq's 36.2\% refusal rate is our own
+200k/day token-quota exhaustion, a 1.52$\times$ oversubscription baked into
+the probe design; Gemini's 23.6\% refusals are free-tier request-quota
+pressure, episodic by day, with the probe's own traffic unable to exhaust
+the quota alone and per-day cumulative analysis requiring a co-consumer,
+consistent with concurrent Gemini traffic in other experiments' logs;
+Mistral's single 429 is a genuine provider-side capacity shortage. A
+fourth phenomenon is genuinely provider-side: 09-28's 107 HTTP~5xx and
+slow-tail episode with zero 429s, a 5xx storm (06:00--09:00 PDT) followed
+by a slow tail (11:00--14:00 PDT). Our earlier headline, that Gemini
+daytime service is much worse than nighttime, is withdrawn as a quota
+artifact, and the smooth aggregate hourly 429 gradient is a mixture
+artifact of averaging three quota-dirty days with a provider-incident day
+and two quiet days. What survives is a cautionary tale about shared
+credentials in client-side measurement, a 429 forensics recipe, and three
+distributional facts: a bursty, episodic fat tail on Gemini (9.8\% of
+successful requests over 10~s, p99 44.8~s [31.7, 61.8]~s), concentrated on
+the new-schema samples so instrumentation remains a confounder we cannot
+rule out, whose delay accrues before the first streamed byte with
+attribution explicitly limited; a median 574~ms reasoning-token tax on
+Groq's visible TTFT; and Mistral at 99.9\% success with no measurable tail.
+All results are script-computed from a frozen snapshot, and the prober
+design is cheap enough to run indefinitely.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\end{document}
