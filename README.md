@@ -4,6 +4,8 @@ Reproducibility artifact for the paper *"Client-Side Measurement of Free-Tier
 LLM Inference: Server-Side TTFT Tails and Reasoning Overhead across Three
 Providers"* (submitted to ACM SIGMETRICS 2027 Fall).
 
+Paper: [arXiv:2612.22965](https://arxiv.org/abs/2612.22965)
+
 From a single US West vantage point, a probe hit the free tiers of Groq,
 Gemini, and Mistral every 3 minutes for 4.6 days (2026-09-25 to 2026-09-29),
 recording time-to-first-token, SSE chunking, HTTP status, and connection
@@ -32,7 +34,7 @@ negative result.
 
 ## Reproducing the paper's numbers
 
-```bash
+```
 cd paper
 python3 analysis_round3.py        # round-3: per-day outcome table, 5xx incident, Kaplan-Meier
 python3 analysis_quota_forensics2.py  # round-2: quota forensics, co-consumer alignment
